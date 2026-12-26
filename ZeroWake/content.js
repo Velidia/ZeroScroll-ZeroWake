@@ -1,5 +1,6 @@
 /**
- * ZeroWake v1.4 - Prevent system sleep while media is playing
+ * ZeroWake v1.5 - Prevent system sleep while media is playing
+ * Toggle is GLOBAL (chrome.storage.local), shared by all tabs.
  * 
  * Strategy:
  * 1. Detect audio/video playback on page (robust: handles SPA, element removal, mute)
@@ -22,7 +23,8 @@
   if (window.__ZeroWakeLoaded) return;
   window.__ZeroWakeLoaded = true;
 
-  let enabled = true;
+  let storedLoaded = false;
+  let enabled = true; // replaced by the stored global value on load
   let silentAudioCtx = null;
   let silentSource = null;
   let silentGain = null;
@@ -170,7 +172,7 @@
   }
 
   function activate() {
-    if (!enabled) return;
+    if (!enabled || !storedLoaded) return;
     startSilentAudio();
     registerGestureResume();
     requestWakeLock();
@@ -213,7 +215,10 @@
   }
 
   function isEffectivelyPlaying(el) {
-    return !el.paused && !el.ended && el.readyState >= 2;
+    // Single source of truth, used by events AND periodic validation.
+    // Muted / zero-volume media must not keep the system awake, and must
+    // not flip-flop back on at the next validation tick.
+    return !el.paused && !el.ended && el.readyState >= 2 && !el.muted && el.volume > 0;
   }
 
   function attachMediaListeners(el) {
@@ -234,11 +239,13 @@
     });
 
     el.addEventListener('volumechange', () => {
-      if (el.muted || el.volume === 0) {
-        updateState(el, false);
-      } else if (isEffectivelyPlaying(el)) {
-        updateState(el, true);
-      }
+      updateState(el, isEffectivelyPlaying(el));
+    });
+
+    // `playing` fires when buffering finishes and playback truly starts;
+    // without it, readyState<2 at `play` time would stick as "paused".
+    el.addEventListener('playing', () => {
+      updateState(el, isEffectivelyPlaying(el));
     });
 
     // If already playing when attached
@@ -281,7 +288,31 @@
 
   const observer = new MutationObserver(() => scanMedia());
 
+  function loadStoredEnabled() {
+    try {
+      chrome.storage.local.get({ enabled: true }, (items) => {
+        enabled = !!(items && items.enabled);
+        storedLoaded = true;
+        if (enabled && getActiveCount() > 0) activate();
+        log('stored enabled =', enabled);
+      });
+    } catch (e) {
+      storedLoaded = true; // storage unavailable: fall back to default ON
+    }
+    try {
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'local' || !changes.enabled) return;
+        enabled = changes.enabled.newValue !== false;
+        storedLoaded = true;
+        if (!enabled) deactivate();
+        else if (getActiveCount() > 0) activate();
+        log('enabled changed via storage =', enabled);
+      });
+    } catch (e) {}
+  }
+
   function init() {
+    loadStoredEnabled();
     scanMedia();
     if (document.body) {
       observer.observe(document.body, { childList: true, subtree: true });
@@ -305,26 +336,46 @@
   // ═══════════════════════════════════
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === 'GET_STATE') {
+      const mediaCount = getActiveCount();
       sendResponse({
         enabled,
-        active: getActiveCount() > 0,
-        mediaCount: getActiveCount(),
+        // `active` = actually keeping the system awake right now.
+        active: enabled && storedLoaded && mediaCount > 0,
+        playing: mediaCount > 0,
+        mediaCount,
         audioCtxState: silentAudioCtx ? silentAudioCtx.state : 'none'
       });
     } else if (msg.type === 'TOGGLE') {
-      enabled = msg.enabled;
+      // Popup normally writes chrome.storage directly (global); this handler
+      // stays consistent and answers with the FULL state.
+      enabled = !!msg.enabled;
+      storedLoaded = true;
+      try { chrome.storage.local.set({ enabled }); } catch (e) {}
       if (!enabled) deactivate();
       else if (getActiveCount() > 0) activate();
       log('enabled =', enabled);
-      sendResponse({ enabled });
+      const mediaCount = getActiveCount();
+      sendResponse({
+        enabled,
+        active: enabled && mediaCount > 0,
+        playing: mediaCount > 0,
+        mediaCount,
+        audioCtxState: silentAudioCtx ? silentAudioCtx.state : 'none'
+      });
     } else if (msg.type === 'KEEPALIVE') {
-      // Background alarm ping: re-assert silent audio if media still playing
-      if (enabled && getActiveCount() > 0) {
+      // Background alarm ping: re-assert silent audio if media still playing.
+      // Report honestly: `kept` only when the AudioContext truly runs
+      // (it stays 'suspended' until a user gesture in this tab).
+      const playing = getActiveCount() > 0;
+      if (enabled && storedLoaded && playing) {
         startSilentAudio(); // no-op if already running, resumes if suspended
-        sendResponse({ kept: true });
-      } else {
-        sendResponse({ kept: false });
       }
+      sendResponse({
+        kept: !!silentAudioCtx && silentAudioCtx.state === 'running',
+        playing,
+        enabled,
+        audioCtxState: silentAudioCtx ? silentAudioCtx.state : 'none'
+      });
     }
     return true;
   });
