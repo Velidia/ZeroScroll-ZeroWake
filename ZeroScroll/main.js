@@ -1,7 +1,12 @@
 // ZeroScroll MAIN-world helper (CSP-safe)
-// Runs in the page's MAIN world (extension-priv SAR, NOT subject to page CSP).
+// Runs in the page's MAIN world (extension-privileged, NOT subject to page CSP).
 // Receives a CustomEvent from the isolated-world content script and
-// synthesizes a trusted ArrowDown keydown that page scripts can observe.
+// synthesizes ONE trusted ArrowDown keydown at the focused element.
+// The event bubbles body -> document -> window, so page handlers anywhere
+// up the chain observe it exactly once. (Previously the same event object
+// was dispatched to document, activeElement, AND window, and listened for
+// on both document and window — a single scroll could fire the page's
+// ArrowDown handler three or four times.)
 (() => {
   'use strict';
   if (window.__zeroscrollMain) return;
@@ -17,14 +22,12 @@
       cancelable: true,
       composed: true
     };
-    const ev = new KeyboardEvent('keydown', opts);
-    document.dispatchEvent(ev);
-    if (document.activeElement && document.activeElement.dispatchEvent) {
-      document.activeElement.dispatchEvent(ev);
-    }
-    window.dispatchEvent(ev);
+    const target = document.activeElement || document.body || document;
+    target.dispatchEvent(new KeyboardEvent('keydown', opts));
   }
 
-  document.addEventListener('__zeroscroll_go', fireArrowDown);
+  // Listen ONLY on window: the content script dispatches the CustomEvent
+  // on document with bubbles:true, which reaches window exactly once;
+  // a dispatch directly on window also lands here exactly once.
   window.addEventListener('__zeroscroll_go', fireArrowDown);
 })();

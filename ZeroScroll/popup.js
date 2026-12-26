@@ -12,6 +12,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const statusText = document.getElementById('statusText');
   const siteName = document.getElementById('siteName');
 
+  let masterEnabled = true;
+  let platformEnabled = true; // platform of the tab the popup was opened on
+
   const defaultKeys = {
     enabled: true,
     scrollDelay: 400,
@@ -34,7 +37,8 @@ document.addEventListener('DOMContentLoaded', () => {
     hudToggle.checked = items.hudEnabled;
     delaySlider.value = items.scrollDelay;
     delayVal.textContent = `${items.scrollDelay} ms`;
-    updateStatusBadge(items.enabled);
+    masterEnabled = items.enabled;
+    updateStatusBadge();
   });
 
   // Query active tab to detect site
@@ -65,16 +69,21 @@ document.addEventListener('DOMContentLoaded', () => {
       if (res.platform) {
         siteName.textContent = res.platform;
       }
+      if (res.platformEnabled !== undefined) {
+        platformEnabled = res.platformEnabled !== false;
+        updateStatusBadge();
+      }
     });
   });
 
-  function updateStatusBadge(enabled) {
-    if (enabled) {
+  function updateStatusBadge() {
+    const effective = masterEnabled && platformEnabled;
+    if (effective) {
       statusDot.classList.remove('disabled');
       statusText.textContent = 'Active';
     } else {
       statusDot.classList.add('disabled');
-      statusText.textContent = 'Disabled';
+      statusText.textContent = masterEnabled ? 'Platform OFF' : 'Disabled';
     }
   }
 
@@ -90,7 +99,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   masterToggle.addEventListener('change', (e) => {
     const val = e.target.checked;
-    updateStatusBadge(val);
+    masterEnabled = val;
+    updateStatusBadge();
     saveAndBroadcast({ enabled: val });
   });
 

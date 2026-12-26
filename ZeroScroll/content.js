@@ -1,5 +1,5 @@
 /**
- * ZeroScroll v4.3 - Universal Continuous Auto-Scroll Engine
+ * ZeroScroll v4.3.1 - Universal Continuous Auto-Scroll Engine
  * Supported: YouTube Shorts, Instagram Reels, TikTok Web, Facebook Reels, and ANY Video Feed Website!
  */
 
@@ -48,15 +48,26 @@
     universalEnabled: true,
   };
 
+  let configLoaded = false;
+
   function loadConfig() {
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
         chrome.storage.local.get(Object.keys(config), (items) => {
           if (items) Object.assign(config, items);
+          configLoaded = true;
           updateHud();
         });
+        // Safety net: never stay locked out if the storage callback stalls.
+        setTimeout(() => {
+          if (!configLoaded) { configLoaded = true; updateHud(); }
+        }, 3000);
+      } else {
+        configLoaded = true;
       }
-    } catch (e) {}
+    } catch (e) {
+      configLoaded = true;
+    }
   }
 
   try {
@@ -71,7 +82,10 @@
   loadConfig();
 
   function isActive() {
-    return config.enabled && config[PLATFORM_KEY];
+    // configLoaded gate: config starts as all-true defaults, so without
+    // this gate a tab could auto-scroll for a few frames on an old
+    // stored "disabled" setting before storage finishes loading.
+    return configLoaded && config.enabled && config[PLATFORM_KEY];
   }
 
   // ═══════════════════════════════════
@@ -81,9 +95,11 @@
   // ═══════════════════════════════════
   function fireMainWorldArrowDown() {
     try {
+      // Dispatch ONLY on document (bubbles to the MAIN-world window
+      // listener exactly once). Dispatching on window too made the
+      // page's ArrowDown handler fire multiple times per scroll.
       const ev = new CustomEvent('__zeroscroll_go', { bubbles: true, composed: true });
       document.dispatchEvent(ev);
-      window.dispatchEvent(ev);
     } catch (e) {}
   }
 
@@ -152,9 +168,17 @@
   // ═══════════════════════════════════
   let lastUserInput = 0;
   const USER_INPUT_GRACE_MS = 2500;
+  // Window during which OUR OWN scroll dispatches (smooth scrollIntoView,
+  // ArrowDown keydown, wheel) must not be recorded as user interaction —
+  // otherwise a <2.5s video right after a long one gets skipped.
+  let ownScrollUntil = 0;
 
-  function markUserInput() { lastUserInput = Date.now(); }
+  function markUserInput() {
+    if (Date.now() < ownScrollUntil) return;
+    lastUserInput = Date.now();
+  }
   function isUserInteracting() {
+    if (Date.now() < ownScrollUntil) return false;
     return Date.now() - lastUserInput < USER_INPUT_GRACE_MS;
   }
 
@@ -172,158 +196,168 @@
   // Universal Multi-Strategy Scroll Engine
   // ═══════════════════════════════════
   let scrollLock = false;
+  let lastScrollAt = 0;
+  const SCROLL_COOLDOWN_MS = 1200; // min gap between auto-scrolls
+
+  // getClientRects-based visibility: offsetParent is null for fixed-position
+  // elements, which wrongly rejected visible buttons.
+  function visible(el) {
+    return !!el && el.getClientRects().length > 0;
+  }
+
+  function clickFirst(selectors) {
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel);
+      if (btn && visible(btn)) { btn.click(); return true; }
+    }
+    return false;
+  }
+
+  // Identity of the currently active video. Movement = different element
+  // or different source. currentTime is deliberately excluded: it always
+  // advances, which would fake "movement" on the same video.
+  function videoSig() {
+    const v = getActiveVideo();
+    if (!v) return null;
+    return { el: v, src: v.currentSrc || v.src || '' };
+  }
+
+  function videoMoved(before) {
+    const nowSig = videoSig();
+    if (!nowSig) return true; // unknown (navigating?) — stop the chain
+    if (!before) return true;
+    return nowSig.el !== before.el || nowSig.src !== before.src;
+  }
 
   function doScroll() {
-    if (!isActive() || scrollLock) return;
+    if (!isActive() || scrollLock) return false;
+    const now = Date.now();
+    if (now - lastScrollAt < SCROLL_COOLDOWN_MS) return false;
     scrollLock = true;
-    log('⬇ Auto-scrolling to next video...');
+    lastScrollAt = now;
     setProgress(100);
+    log('Auto-scrolling to next video...');
+
+    const before = videoSig();
 
     setTimeout(() => {
-      let done = false;
+      ownScrollUntil = Date.now() + 1500;
+      const steps = [];
 
-      // ═══ YOUTUBE SHORTS ═══
+      // ═══ Platform-specific primary step (click/scroll) ═══
       if (isYouTube) {
-        const btnSelectors = [
-          '#navigation-button-down button',
-          '#navigation-button-down ytd-button-renderer button',
-          '#navigation-button-down tp-yt-paper-button',
-          'ytd-reel-video-renderer[is-active] #navigation-button-down button',
-          'button[aria-label="Next video"]',
-          'button[aria-label*="Next" i]',
-        ];
-        for (const sel of btnSelectors) {
-          const btn = document.querySelector(sel);
-          if (btn && btn.offsetParent !== null) {
-            btn.click();
-            done = true;
-            break;
-          }
-        }
-        if (!done) {
+        steps.push(() => {
+          if (clickFirst([
+            '#navigation-button-down button',
+            '#navigation-button-down ytd-button-renderer button',
+            '#navigation-button-down tp-yt-paper-button',
+            'ytd-reel-video-renderer[is-active] #navigation-button-down button',
+            'button[aria-label="Next video"]',
+            'button[aria-label*="Next" i]',
+          ])) return true;
           const container = document.querySelector('#shorts-container');
           if (container && container.scrollHeight > container.clientHeight) {
             container.scrollBy({ top: container.clientHeight, behavior: 'smooth' });
-            done = true;
+            return true;
           }
-        }
-        if (!done) {
           const activeReel = document.querySelector('ytd-reel-video-renderer[is-active]');
-          if (activeReel?.nextElementSibling) {
+          if (activeReel && activeReel.nextElementSibling) {
             activeReel.nextElementSibling.scrollIntoView({ behavior: 'smooth', block: 'start' });
-            done = true;
+            return true;
           }
-        }
+          return false;
+        });
       }
 
-      // ═══ TIKTOK ═══
-      if (isTikTok && !done) {
-        const ttSelectors = [
+      if (isTikTok) {
+        steps.push(() => clickFirst([
           'button[data-e2e="arrow-right"]',
           '[data-e2e="arrow-right"]',
           'button[aria-label="Go to next video"]',
           'button[aria-label="Scroll down"]',
           'button[aria-label*="Next" i]',
-        ];
-        for (const sel of ttSelectors) {
-          const btn = document.querySelector(sel);
-          if (btn) {
-            btn.click();
-            done = true;
-            break;
-          }
-        }
+        ]));
       }
 
-      // ═══ FACEBOOK REELS ═══
-      if (isFacebook && !done) {
-        const fbSelectors = [
+      if (isFacebook) {
+        steps.push(() => clickFirst([
           'div[role="button"][aria-label*="Next" i]',
           'div[role="button"][aria-label*="Selanjutnya" i]',
           'div[aria-label="Next Reel"]',
           'div[aria-label="Reel berikutnya"]',
           'div[role="button"][aria-label*="Down" i]',
           'a[aria-label*="Next" i]',
-        ];
-        for (const sel of fbSelectors) {
-          const btn = document.querySelector(sel);
-          if (btn && btn.offsetParent !== null) {
-            btn.click();
-            done = true;
-            break;
-          }
-        }
+        ]));
       }
 
-      // ═══ INSTAGRAM REELS ═══
-      if (isInstagram && !done) {
-        const videos = document.querySelectorAll('video');
-        for (const v of videos) {
-          const rect = v.getBoundingClientRect();
-          const centerY = rect.top + rect.height / 2;
-          if (centerY > 0 && centerY < window.innerHeight && !v.paused) {
-            let parent = v;
-            for (let i = 0; i < 15; i++) {
-              parent = parent.parentElement;
-              if (!parent) break;
-              const next = parent.nextElementSibling;
-              if (next && next.querySelector('video')) {
-                next.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                done = true;
-                break;
+      if (isInstagram) {
+        steps.push(() => {
+          const videos = document.querySelectorAll('video');
+          for (const v of videos) {
+            const rect = v.getBoundingClientRect();
+            const centerY = rect.top + rect.height / 2;
+            if (centerY > 0 && centerY < window.innerHeight && !v.paused) {
+              let parent = v;
+              for (let i = 0; i < 15; i++) {
+                parent = parent.parentElement;
+                if (!parent) break;
+                const next = parent.nextElementSibling;
+                if (next && next.querySelector('video')) {
+                  next.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                  return true;
+                }
               }
             }
-            if (done) break;
           }
-        }
+          return false;
+        });
       }
 
-      // ═══ UNIVERSAL FALLBACK (For Facebook, Reddit, X, and any Video Site) ═══
-      if (!done) {
-        // Fallback A: Find next video element in DOM and scroll into view
+      // ═══ Universal fallback A: next video element into view ═══
+      steps.push(() => {
         const videos = Array.from(document.querySelectorAll('video'));
         const activeV = getActiveVideo();
         if (activeV && videos.length > 1) {
           const idx = videos.indexOf(activeV);
           if (idx !== -1 && idx < videos.length - 1) {
-            const nextV = videos[idx + 1];
-            nextV.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            done = true;
+            videos[idx + 1].scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return true;
           }
         }
-      }
+        return false;
+      });
 
-      // Fallback B: Fire trusted ArrowDown from MAIN world (only if nothing worked)
-      if (!done) {
-        fireMainWorldArrowDown();
-      }
+      // ═══ Fallback B: trusted ArrowDown from MAIN world ═══
+      steps.push(() => { fireMainWorldArrowDown(); return true; });
 
-      // Fallback C: Viewport scrollBy
-      if (!done) {
-        window.scrollBy({ top: window.innerHeight, behavior: 'smooth' });
-      }
+      // ═══ Fallback C: viewport scrollBy (last resort, exclusive) ═══
+      steps.push(() => { window.scrollBy({ top: window.innerHeight, behavior: 'smooth' }); return true; });
 
-      // Fallback D: Synthetic Wheel event (only as last resort)
-      if (!done) {
-        try {
-          const wheelEv = new WheelEvent('wheel', {
-            deltaY: 700,
-            bubbles: true,
-            cancelable: true,
-            composed: true
-          });
-          window.dispatchEvent(wheelEv);
-          document.dispatchEvent(wheelEv);
-        } catch (e) {}
-      }
+      // Run steps one at a time; advance only if the active video did
+      // not actually change. Steps NEVER stack in the same tick.
+      const runStep = (i) => {
+        if (i >= steps.length) return;
+        let dispatched = false;
+        try { dispatched = !!steps[i](); } catch (e) {}
+        if (i === steps.length - 1) return;
+        setTimeout(() => {
+          if (videoMoved(before)) return;
+          // No verifiable movement: try the next fallback. If the step
+          // did not even dispatch (selector miss), fall through at once
+          // on the next tick instead of waiting the full verify window.
+          runStep(i + 1);
+        }, dispatched ? 700 : 50);
+      };
+      runStep(0);
 
-      // Unlock after scroll animation settles
+      // Unlock after animations/verification settle
       setTimeout(() => {
         setProgress(0);
         scrollLock = false;
       }, 1500);
-
     }, Math.max(50, config.scrollDelay));
+
+    return true;
   }
 
   // ═══════════════════════════════════
@@ -377,9 +411,8 @@
       const recentlySeeked = Date.now() - (lastSeekAt.get(video) || 0) < SEEK_SKIP_MS;
 
       if (dur - ct <= 0.3 && ct > 0.5 && !timeupdateTriggered && !recentlySeeked) {
-        timeupdateTriggered = true;
         log('EVENT: timeupdate near-end trigger');
-        doScroll();
+        if (doScroll()) timeupdateTriggered = true;
       }
       if (ct < 1.0) {
         timeupdateTriggered = false;
@@ -408,9 +441,13 @@
   let lastTrackedVideo = null;
   let lastTrackedTime = -1;
 
+  let lastRafCheck = 0;
   function rafPoll() {
     requestAnimationFrame(rafPoll);
     if (!isActive()) return;
+    const rafNow = performance.now();
+    if (rafNow - lastRafCheck < 150) return;
+    lastRafCheck = rafNow;
 
     const video = getActiveVideo();
     if (!video) return;
@@ -469,7 +506,12 @@
     document.querySelectorAll('video').forEach(attachVideoListeners);
   }
 
-  const domObserver = new MutationObserver(() => scanVideos());
+  let scanQueued = false;
+  const domObserver = new MutationObserver(() => {
+    if (scanQueued) return;
+    scanQueued = true;
+    requestAnimationFrame(() => { scanQueued = false; scanVideos(); });
+  });
 
   function init() {
     log('Initializing Universal Auto-Scroll...');
@@ -480,7 +522,7 @@
     if (document.body) {
       domObserver.observe(document.body, { childList: true, subtree: true });
     }
-    setInterval(scanVideos, 2000);
+    setInterval(scanVideos, 5000);
   }
 
   if (document.body) {

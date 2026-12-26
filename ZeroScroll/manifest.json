@@ -1,12 +1,11 @@
 {
   "manifest_version": 3,
   "name": "ZeroScroll - Auto Scroll Reels, Shorts & TikTok",
-  "version": "4.3.0",
+  "version": "4.3.1",
   "description": "Auto-scroll Instagram Reels, YouTube Shorts, and TikTok videos automatically when finished.",
   "permissions": [
     "storage",
-    "activeTab",
-    "scripting"
+    "activeTab"
   ],
   "host_permissions": [
     "*://*.instagram.com/*",
